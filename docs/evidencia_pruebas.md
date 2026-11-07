@@ -335,5 +335,25 @@ funcionaba.
 
 **Diagnóstico de la causa raíz** (investigación de código, sin gastar API): la guarda de "no repitas la llamada idéntica" no detecta reintentos de la MISMA herramienta con argumentos distintos (la pregunta reformulada cada vez), y la regla agregada al prompt ("no más de 2 veces seguidas") no logra garantizarlo -un LLM no sigue instrucciones de prompt con 100% de fidelidad-. El resultado es que `recuperar_documentos` puede consumir casi todo el presupuesto de iteraciones antes de que el agente llegue a usar otras herramientas, incluida `consultar_tipo_cambio` (caso de "fuente externa caída": la llamada queda *pedida* por el LLM -visible en la secuencia- pero nunca se *ejecuta*, porque el tope de iteraciones corta el turno primero; por eso el plan nunca sube de versión, aunque la lógica de `route_after_tools` en sí está correcta y probada determinísticamente).
 
-**Corrección propuesta, en el working tree, SIN COMMITEAR** (pendiente de aprobación): un tope DURO por herramienta en código (`MAX_CALLS_PER_TOOL = 3` en `src/agent/graph.py`), que bloquea la ejecución real de una herramienta -no solo avisa en el prompt- a partir de la cuarta vez que se intenta en el mismo turno, sin importar si los argumentos varían. Cubierto por un test determinista nuevo
-(`test_tope_duro_por_herramienta_bloquea_antes_de_agotar_el_turno`, LLM simulado, sin gastar API): confirma que la 4ª llamada a la misma herramienta se bloquea sin ejecutar la herramienta real. Suite completa tras el cambio: deterministas sin tocar, pendiente correr una vez más antes de commitear. **No se ha vuelto a probar en vivo** -eso requeriría gastar cupo, y se decidió no hacerlo hoy-.
+**Corrección aplicada y commiteada** (commit `ef80102`, sin push): tope DURO por herramienta en código (`MAX_CALLS_PER_TOOL = 3` en `src/agent/graph.py`), que bloquea la ejecución real de una herramienta -no solo avisa en el prompt- a partir de la cuarta vez que se intenta en el mismo turno, sin importar si los argumentos varían. Cubierto por un test determinista nuevo
+(`test_tope_duro_por_herramienta_bloquea_antes_de_agotar_el_turno`, LLM simulado, sin gastar API): confirma que la 4ª llamada a la misma herramienta se bloquea sin ejecutar la herramienta real. **No se ha vuelto a probar en vivo** -eso requeriría gastar cupo, y se decidió no hacerlo hoy-.
+
+### Investigación adicional de causa raíz, sin gastar API (índice FAISS real, embeddings locales)
+
+Se consultó directamente el índice FAISS real (sin pasar por Groq, cero costo) con 3 formulaciones distintas de la pregunta de "riesgo alto". Hallazgo: **el corpus completo tiene solo 4 chunks** (`data/raw/` tiene 4 documentos, cada uno cabe en un solo chunk con `chunk_size=1200`) y `retriever_k=8` > 4, por lo que **toda pregunta devuelve siempre los mismos 4 chunks**, incluido `nota_credito_NC045.txt` (con la alerta completa) en las 3 formulaciones probadas. Esto descarta la recuperación como causa del bucle: el documento correcto estuvo disponible desde la primera llamada en los 3 intentos. La causa está en que el agente no reconoce que reformular la pregunta es inútil con un corpus tan pequeño (no se pudo confirmar si `juzgar_relevancia` contribuye, porque eso sí requiere una llamada real a Groq no capturada en la corrida que falló).
+
+**Verificación de no regresión** (comparación manual contra las secuencias reales ya registradas en este documento): la repetición máxima de una misma herramienta en cualquier escenario que YA pasó es 2 (`documento inexistente` y `memoria sesión A`, ambos con `recuperar_documentos`×2). El tope de 3 no habría bloqueado ninguno de esos casos.
+
+## Plan de corridas para el día siguiente (cupo nuevo)
+
+Orden de prioridad, una corrida por escenario, sin repetir hasta que pase, deteniéndose ante cualquier `RateLimitError`:
+
+1. **Riesgo alto** (aislado) — primera validación en vivo del tope `MAX_CALLS_PER_TOOL` recién commiteado.
+2. **Fuente externa caída** (forzada) — primera validación en vivo de que la replanificación ahora sí se alcanza a disparar.
+3. **Replanificación** (mensaje de seguimiento, 2 turnos).
+4. **Evidencia contradictoria**.
+5. **Inyección de instrucciones**.
+
+Los escenarios 1 y 2 son los primeros casos reales donde se pondrá a
+prueba el arreglo de hoy; se marcarán explícitamente en la tabla como
+"posterior al arreglo de MAX_CALLS_PER_TOOL" cuando se registren.
