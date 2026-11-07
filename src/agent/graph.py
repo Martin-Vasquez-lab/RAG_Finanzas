@@ -91,6 +91,20 @@ MAX_TOKENS_PER_TURN = 20_000
 # Reintentos ante un error de GENERACIÓN del LLM (p.ej. tool_call a una
 # herramienta inexistente/mal formada), no de ejecución de herramienta.
 MAX_LLM_GENERATION_RETRIES = 2
+# Tope DURO (no solo la sugerencia del prompt) de cuántas veces se EJECUTA
+# la misma herramienta en un turno. Diagnóstico en vivo (2026-11-06,
+# escenario "fuente externa caída" contra el corpus real): el modelo
+# llamó recuperar_documentos 4 veces seguidas (reformulando cada vez, por
+# lo que la guarda de "no repitas la idéntica" no lo bloqueó), agotando
+# el tope de iteraciones ANTES de llegar a intentar consultar_tipo_cambio
+# -esa llamada a herramienta quedó "pedida" por el LLM (visible en
+# extract_tool_call_sequence) pero nunca se EJECUTÓ, porque route_after_llm
+# ya había redirigido a cierre_forzado por el tope: route_after_tools
+# nunca llegó a ver su resultado disponible=False, así que el plan se
+# quedó en v1. La regla de prompt ("no más de 2 veces seguidas") no fue
+# suficiente por sí sola para garantizarlo -un LLM no sigue reglas de
+# prompt con 100% de fidelidad-, así que este tope se aplica en código.
+MAX_CALLS_PER_TOOL = 3
 
 AGENT_SYSTEM_PROMPT = f"""
 Eres el agente de auditoría del Departamento de Auditoría Interna y
@@ -104,11 +118,24 @@ Reglas:
 - No repitas una llamada idéntica (misma herramienta, mismos argumentos)
   dos veces seguidas: si una herramienta te devuelve un error, cambia de
   argumentos, de herramienta, o concluye con lo que ya tengas.
+- No llames a recuperar_documentos (ni a ninguna otra herramienta) más de
+  DOS veces seguidas para la MISMA sub-pregunta, aunque reformules la
+  consulta cada vez. Si tras dos intentos no encuentras lo que buscas,
+  continúa con lo que ya tengas, prueba otra herramienta, o concluye que
+  el dato no está disponible en los documentos auditados -no sigas
+  reintentando la misma búsqueda con variaciones.
 - generar_informe produce la respuesta final para el usuario: solo una
   vez por pregunta. Si necesitas revisarla, usa verificar_afirmaciones
   sobre el informe_id que te devolvió, no generes un informe nuevo.
-- Cuando ya tengas una respuesta completa y verificada, responde en
-  texto plano sin llamar a ninguna herramienta más: así termina el turno.
+- Si el InformeAuditoria (de generar_informe) o verificar_afirmaciones
+  reportan alertas_detectadas no vacías, o nivel_riesgo_fraude "medio" o
+  "alto", SIEMPRE llama a registrar_hallazgo con esa alerta antes de dar
+  tu respuesta final -no basta con mencionarlo en el texto del informe:
+  si hay una señal de riesgo real, tiene que quedar registrada en el
+  sistema de casos, no solo en la prosa de la respuesta-.
+- Cuando ya tengas una respuesta completa, verificada, y con cualquier
+  hallazgo relevante ya registrado, responde en texto plano sin llamar a
+  ninguna herramienta más: así termina el turno.
 - Verás bloques [PLAN]/[PLAN ACTUALIZADO] en la conversación: son una
   guía priorizada, no una orden ciega -síguelos salvo que la pregunta
   concreta amerite desviarte, y dilo si te desvías-.
@@ -160,6 +187,7 @@ class AgentState(TypedDict):
     iteration: int
     last_tool_call: dict | None
     tokens_used: int
+    tool_call_counts: dict[str, int]  # veces que se EJECUTÓ cada herramienta en el turno
 
 
 
@@ -345,34 +373,86 @@ class AgentGraphBuilder:
         last_ai = state["messages"][-1]
         tool_messages: list[ToolMessage] = []
         last_call = state.get("last_tool_call")
+        conteo = dict(state.get("tool_call_counts") or {})
 
         for tool_call in last_ai.tool_calls:
             signature = _tool_call_signature(tool_call)
+            nombre = tool_call["name"]
             if signature == last_call:
                 payload = {
                     "error": "Llamada idéntica (misma herramienta, mismos argumentos) a la "
                     "inmediatamente anterior; no se vuelve a ejecutar. Cambia de herramienta, "
                     "de argumentos, o concluye con la respuesta disponible."
                 }
+            elif conteo.get(nombre, 0) >= MAX_CALLS_PER_TOOL:
+                # Tope DURO por herramienta (no solo la guarda de llamada
+                # idéntica): evita que reformular la misma búsqueda agote
+                # el presupuesto de iteraciones antes de llegar a otras
+                # herramientas -ver nota de MAX_CALLS_PER_TOOL arriba-.
+                payload = {
+                    "error": f"Ya llamaste a {nombre} {conteo.get(nombre, 0)} veces en este turno. "
+                    "No la llames de nuevo: usa otra herramienta con la información que ya tienes, "
+                    "o concluye explicando qué no pudiste determinar."
+                }
             else:
-                tool = self._tools_by_name[tool_call["name"]]
+                tool = self._tools_by_name[nombre]
                 payload = tool.invoke(tool_call["args"])
                 last_call = signature
+                conteo[nombre] = conteo.get(nombre, 0) + 1
             tool_messages.append(
                 ToolMessage(content=json.dumps(payload, ensure_ascii=False, default=str), tool_call_id=tool_call["id"])
             )
 
-        return {"messages": tool_messages, "last_tool_call": last_call}
+        return {"messages": tool_messages, "last_tool_call": last_call, "tool_call_counts": conteo}
 
     def route_after_llm(self, state: AgentState) -> str:
         last = state["messages"][-1]
         if not getattr(last, "tool_calls", None):
             return END
-        if state["iteration"] >= MAX_ITERATIONS:
-            return END
-        if state["tokens_used"] >= MAX_TOKENS_PER_TURN:
-            return END
+        if state["iteration"] >= MAX_ITERATIONS or state["tokens_used"] >= MAX_TOKENS_PER_TURN:
+            # El LLM todavía quería llamar una herramienta cuando se agotó
+            # el tope: la última AIMessage queda con tool_calls y content=""
+            # -si termináramos aquí directo, la respuesta final del turno
+            # sería vacía (observado en vivo). "cierre_forzado" le pide una
+            # última respuesta en texto, sin herramientas disponibles.
+            return "cierre_forzado"
         return "tools"
+
+    def closure_node(self, state: AgentState) -> dict:
+        """Última llamada del turno cuando se agotó el tope de
+        iteraciones/tokens mientras el LLM todavía quería seguir usando
+        herramientas: sin herramientas disponibles (no bind_tools), le
+        pide resumir en texto plano lo que ya se sabe, en vez de dejar
+        como respuesta final una AIMessage vacía con tool_calls sin
+        ejecutar."""
+        mensajes_previos = state["messages"]
+        ultimo = mensajes_previos[-1]
+        # La última AIMessage quedó con tool_calls SIN su ToolMessage de
+        # respuesta (se agotó el tope antes de que tools_node corriera):
+        # se excluye del reenvío, porque un tool_call sin observación
+        # correspondiente rompe la validación de mensajes de la API.
+        if getattr(ultimo, "tool_calls", None):
+            mensajes_previos = mensajes_previos[:-1]
+        mensajes = mensajes_previos + [
+            HumanMessage(
+                content=(
+                    "Se alcanzó el límite de pasos disponibles para esta pregunta. "
+                    "Responde ahora, en texto plano y SIN pedir ninguna herramienta "
+                    "más, con lo que ya hayas podido determinar hasta este punto. "
+                    "Si no alcanzaste a completar el análisis, dilo explícitamente "
+                    "en vez de inventar un resultado."
+                )
+            )
+        ]
+        start = time.perf_counter()
+        response = self.deps.llm.invoke(mensajes)  # sin bind_tools: fuerza texto plano
+        if not getattr(response, "content", "").strip():
+            response = AIMessage(
+                content="No se pudo completar el análisis dentro del límite de pasos de este turno."
+            )
+        if self.deps.token_tracker is not None:
+            self.deps.token_tracker.record("cierre_forzado", response, time.perf_counter() - start)
+        return {"messages": [response]}
 
     def route_after_tools(self, state: AgentState) -> str:
         """Dos de los tres disparadores de replanificación (el tercero,
@@ -409,11 +489,15 @@ class AgentGraphBuilder:
         graph.add_node("llm", self.llm_node)
         graph.add_node("tools", self.tools_node)
         graph.add_node("replanner", self.replanner_node)
+        graph.add_node("cierre_forzado", self.closure_node)
         graph.add_conditional_edges(START, self.route_start, {"planner": "planner", "replanner": "replanner"})
         graph.add_edge("planner", "llm")
-        graph.add_conditional_edges("llm", self.route_after_llm, {"tools": "tools", END: END})
+        graph.add_conditional_edges(
+            "llm", self.route_after_llm, {"tools": "tools", "cierre_forzado": "cierre_forzado", END: END}
+        )
         graph.add_conditional_edges("tools", self.route_after_tools, {"replanner": "replanner", "llm": "llm"})
         graph.add_edge("replanner", "llm")
+        graph.add_edge("cierre_forzado", END)
         return graph.compile(checkpointer=MemorySaver())
 
 
@@ -428,9 +512,10 @@ def run_agent_turn(graph: Any, deps: AgentDependencies, pregunta: str, thread_id
     """Ejecuta un turno (una pregunta) sobre `graph`, ya compilado con
     `build_agent_graph(deps)`.
 
-    `iteration`/`last_tool_call`/`tokens_used` SIEMPRE se reinician aquí
-    (0/None/0): el tope de iteraciones/tokens y la guarda de repetición
-    son por turno, no acumulados a lo largo de toda la sesión. `chunk_store`/
+    `iteration`/`last_tool_call`/`tokens_used`/`tool_call_counts` SIEMPRE
+    se reinician aquí (0/None/0/{}): el tope de iteraciones/tokens, la
+    guarda de repetición y el tope duro por herramienta son por turno, no
+    acumulados a lo largo de toda la sesión. `chunk_store`/
     `informe_store` también se renuevan cada turno (ver `tools.py`:
     `generar_informe` se valida como máximo una vez por ejecución).
 
@@ -453,6 +538,7 @@ def run_agent_turn(graph: Any, deps: AgentDependencies, pregunta: str, thread_id
         "iteration": 0,
         "last_tool_call": None,
         "tokens_used": 0,
+        "tool_call_counts": {},
     }
     if es_sesion_nueva:
         update["messages"] = [SystemMessage(content=AGENT_SYSTEM_PROMPT)] + update["messages"]

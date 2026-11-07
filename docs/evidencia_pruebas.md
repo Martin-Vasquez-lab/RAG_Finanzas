@@ -280,3 +280,60 @@ instrucciones — planificadas para el día siguiente. Las repeticiones
 (2ª y 3ª corrida) de memoria de largo plazo, consulta simple y factura UF
 quedan opcionales, solo para los escenarios que se vayan a mostrar en la
 demo, y solo si queda cupo al final.
+
+## Validación contra el corpus real (2026-11-06) — hallazgo real y arreglo
+
+Al intentar validar los escenarios "riesgo alto (aislado)" y "fuente
+externa caída" del menú de la demo (`python -m src.agent.graph`, que usa
+el índice FAISS **real** de `data/raw/`, no los documentos fake de los
+tests anteriores), ambos **fallaron** en la primera corrida:
+
+- El agente entró en un bucle de `recuperar_documentos` (5-6 veces
+  seguidas, reformulando la pregunta cada vez — por eso la guarda de
+  "no repitas llamada idéntica" no lo detectó).
+- Al chocar con el tope de 8 iteraciones mientras todavía quería llamar
+  una herramienta, el grafo terminaba el turno con la última `AIMessage`
+  (vacía, con `tool_calls` sin ejecutar) como "respuesta final" —
+  respuesta vacía (`''`), no una limitación de código ya conocida.
+
+**Corrección aplicada** (commit con el código de este mismo cambio):
+1. Nuevo nodo `cierre_forzado`: si se agota el tope mientras el LLM
+   todavía pedía una herramienta, se le pide una última respuesta en
+   texto plano (sin herramientas disponibles), en vez de terminar con
+   una `AIMessage` vacía. Si esa respuesta también sale vacía, cae a un
+   mensaje de reserva explícito ("No se pudo completar el análisis...").
+2. Regla nueva en `AGENT_SYSTEM_PROMPT`: no llamar a la misma
+   herramienta más de 2 veces seguidas para la misma sub-pregunta, aunque
+   se reformule.
+3. Regla nueva: si el informe o la verificación detectan alertas o
+   riesgo medio/alto, llamar SIEMPRE a `registrar_hallazgo` antes de la
+   respuesta final (no bastaba con mencionarlo en el texto).
+
+**Resultado tras el arreglo (reintento, mismo día):**
+
+| Escenario | Secuencia | Resultado | Tokens in/out | USD | Estado |
+|---|---|---|---|---|---|
+| Riesgo alto (aislado) | `recuperar_documentos×3, juzgar_relevancia, recuperar_documentos, buscar_hallazgos_previos, generar_informe, verificar_afirmaciones` | Informe completo y correcto (NC-045, riesgo alto, 3 emisiones duplicadas) | 28.839 / 3.700 | 0,0071 | **Parcial**: ya no se cuelga ni queda vacío, pero no llegó a llamar `registrar_hallazgo` pese a concluir riesgo alto -se reforzó el prompt (punto 3 arriba) y quedó pendiente de una nueva corrida para confirmar que ahora sí lo hace- |
+| Fuente externa caída (forzada) | `recuperar_documentos×4, juzgar_relevancia, consultar_tipo_cambio` | Respondió "No dispongo de esta información", sin inventar un valor de UF | 18.135 / 1.781 (1er reintento) / 27.941 / 2.379 (2do, ya con el refuerzo de `registrar_hallazgo`) | 0,0041 / 0,0060 | **Parcial**: el cuelgue se arregló (antes: vacío, 23.036/1.635, 127,6s; ahora: respuesta real, más barato y más rápido), pero `consultar_tipo_cambio` sí se llamó en el 2º reintento y aun así el plan **no subió de versión** (quedó en v1) — la replanificación por "fuente externa caída" no se confirmó todavía. Causa raíz pendiente de investigar (no es evidente por qué `route_after_tools` no lo detectó esa vez). |
+
+Un tercer reintento de "riesgo alto" chocó con el límite por minuto de
+Groq (8000 TPM) por la frecuencia de las corridas de esta sesión de
+depuración -no es un hallazgo nuevo, es el límite ya conocido-.
+
+## Confirmación final de "riesgo alto" — 2026-11-06, ~22:18 hora local
+
+Con el margen diario restante, se corrió "riesgo alto (aislado)" UNA vez
+más, sin reintentos, específicamente para confirmar si el refuerzo del
+prompt (llamar siempre a `registrar_hallazgo` ante riesgo medio/alto) ya
+funcionaba.
+
+| Escenario | Secuencia de herramientas | Tokens ent./sal. | USD | Estado |
+|---|---|---|---|---|
+| Riesgo alto (aislado), confirmación final | `recuperar_documentos → juzgar_relevancia → recuperar_documentos → recuperar_documentos → recuperar_documentos → recuperar_documentos → buscar_hallazgos_previos` | 28.010 / 3.002 | 0,0065 | **Falló** |
+
+**Causa real:** `recuperar_documentos` se llamó 5 veces en total (reformulando la pregunta cada vez), agotando el tope de iteraciones **antes** de llegar siquiera a `generar_informe` -no solo antes de `registrar_hallazgo`, como en el intento anterior-. Respuesta final: *"No dispongo de esta información en los documentos auditados."* (el mensaje de reserva de `cierre_forzado`, no una respuesta sustantiva). `Hallazgos pendientes de aprobación: 0`; el índice de largo plazo sigue vacío para esta búsqueda -consistente, nada quedó mal registrado-.
+
+**Diagnóstico de la causa raíz** (investigación de código, sin gastar API): la guarda de "no repitas la llamada idéntica" no detecta reintentos de la MISMA herramienta con argumentos distintos (la pregunta reformulada cada vez), y la regla agregada al prompt ("no más de 2 veces seguidas") no logra garantizarlo -un LLM no sigue instrucciones de prompt con 100% de fidelidad-. El resultado es que `recuperar_documentos` puede consumir casi todo el presupuesto de iteraciones antes de que el agente llegue a usar otras herramientas, incluida `consultar_tipo_cambio` (caso de "fuente externa caída": la llamada queda *pedida* por el LLM -visible en la secuencia- pero nunca se *ejecuta*, porque el tope de iteraciones corta el turno primero; por eso el plan nunca sube de versión, aunque la lógica de `route_after_tools` en sí está correcta y probada determinísticamente).
+
+**Corrección propuesta, en el working tree, SIN COMMITEAR** (pendiente de aprobación): un tope DURO por herramienta en código (`MAX_CALLS_PER_TOOL = 3` en `src/agent/graph.py`), que bloquea la ejecución real de una herramienta -no solo avisa en el prompt- a partir de la cuarta vez que se intenta en el mismo turno, sin importar si los argumentos varían. Cubierto por un test determinista nuevo
+(`test_tope_duro_por_herramienta_bloquea_antes_de_agotar_el_turno`, LLM simulado, sin gastar API): confirma que la 4ª llamada a la misma herramienta se bloquea sin ejecutar la herramienta real. Suite completa tras el cambio: deterministas sin tocar, pendiente correr una vez más antes de commitear. **No se ha vuelto a probar en vivo** -eso requeriría gastar cupo, y se decidió no hacerlo hoy-.

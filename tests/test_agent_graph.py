@@ -17,6 +17,7 @@ from langchain_core.runnables import Runnable
 from src.agent.case_store import CaseLog, FindingsIndex
 from src.agent.chunk_store import ChunkStore
 from src.agent.graph import (
+    MAX_CALLS_PER_TOOL,
     MAX_ITERATIONS,
     MAX_TOKENS_PER_TURN,
     build_agent_graph,
@@ -104,7 +105,9 @@ def test_grafo_ejecuta_la_secuencia_que_decide_el_llm_no_un_orden_cableado(tmp_p
 def test_tope_de_iteraciones_detiene_el_bucle_sin_colgarse(tmp_path):
     # El guion SIEMPRE pide una herramienta con argumentos distintos (para
     # no toparse con la guarda de repetición antes que con el tope de
-    # iteraciones), más veces de las que el tope debería permitir.
+    # iteraciones), más veces de las que el tope debería permitir. El
+    # +1 extra es para el nodo cierre_forzado, que también llama a
+    # deps.llm (sin tools) una vez más tras agotarse el tope.
     script = [
         ai_tool_call("buscar_hallazgos_previos", {"pregunta": f"tema {i}"}, f"call-{i}")
         for i in range(MAX_ITERATIONS + 3)
@@ -115,7 +118,11 @@ def test_tope_de_iteraciones_detiene_el_bucle_sin_colgarse(tmp_path):
     result = run_agent_turn(build_agent_graph(deps), deps, "pregunta que nunca concluye", thread_id="sesion-loop")
 
     assert result["iteration"] == MAX_ITERATIONS
-    assert llm.calls == MAX_ITERATIONS  # el grafo deja de llamar al LLM al llegar al tope, no sigue de largo
+    assert llm.calls == MAX_ITERATIONS + 1  # las MAX_ITERATIONS decisiones + la llamada de cierre_forzado
+    # cierre_forzado evita que el turno termine con una respuesta vacía:
+    # como el guion no tiene una respuesta de cierre real, cae al mensaje
+    # de reserva, pero DEBE haber algún texto, nunca "".
+    assert result["messages"][-1].content
 
 
 def test_tope_de_tokens_detiene_el_bucle_aunque_la_iteracion_sea_baja(tmp_path):
@@ -126,6 +133,7 @@ def test_tope_de_tokens_detiene_el_bucle_aunque_la_iteracion_sea_baja(tmp_path):
             "call-1",
             usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": MAX_TOKENS_PER_TURN + 1},
         ),
+        ai_final("Resumen de cierre tras agotar el tope de tokens."),  # consumido por cierre_forzado
     ]
     deps = _deps(tmp_path, ScriptedToolCallingLLM(script))
 
@@ -134,6 +142,7 @@ def test_tope_de_tokens_detiene_el_bucle_aunque_la_iteracion_sea_baja(tmp_path):
     # Se detiene tras la primera llamada por TOKENS, no por iteración.
     assert result["iteration"] == 1
     assert result["tokens_used"] >= MAX_TOKENS_PER_TURN
+    assert result["messages"][-1].content == "Resumen de cierre tras agotar el tope de tokens."
 
 
 def test_guarda_contra_llamada_identica_consecutiva_no_la_ejecuta_de_nuevo(tmp_path):
@@ -326,3 +335,81 @@ def test_run_demo_cli_entrada_vacia_termina_sin_correr_ningun_turno(tmp_path):
     run_demo_cli(deps, input_fn=lambda _mensaje: next(entradas), print_fn=salidas.append)
 
     assert llm.calls == 0
+
+
+# --------------------------------------------------------------------------- #
+# cierre_forzado (IE1/IE7): hallazgo real en vivo (contra el corpus real, no
+# los documentos fake de otros tests) -el agente entró en un bucle de
+# recuperar_documentos reformulado, chocó con el tope de iteraciones, y el
+# turno terminaba con una AIMessage vacía con tool_calls sin ejecutar como
+# "respuesta final". Estos tests cubren el arreglo.
+# --------------------------------------------------------------------------- #
+
+
+class _CapturaMensajesFakeLLM(Runnable):
+    """Fake LLM que registra los mensajes EXACTOS que recibió en cada
+    invoke() (no solo cuántas veces lo llamaron), para poder verificar
+    que cierre_forzado nunca reenvía un tool_calls sin su ToolMessage de
+    respuesta -lo que rompería la validación de mensajes de la API real-."""
+
+    def __init__(self, respuestas: list):
+        self._respuestas = list(respuestas)
+        self.mensajes_por_llamada: list[list] = []
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def invoke(self, input, config=None, **kwargs):  # noqa: A002
+        self.mensajes_por_llamada.append(list(input))
+        return self._respuestas.pop(0)
+
+
+def test_cierre_forzado_no_reenvia_tool_calls_colgante_y_no_queda_vacio(tmp_path):
+    script = [
+        ai_tool_call("buscar_hallazgos_previos", {"pregunta": f"tema {i}"}, f"call-{i}")
+        for i in range(MAX_ITERATIONS)
+    ] + [ai_final("Resumen final tras agotar el tope.")]
+    llm = _CapturaMensajesFakeLLM(script)
+    deps = _deps(tmp_path, llm)
+
+    result = run_agent_turn(build_agent_graph(deps), deps, "pregunta que nunca concluye", thread_id="sesion-cierre")
+
+    # La respuesta final del turno NO debe quedar vacía.
+    assert result["messages"][-1].content == "Resumen final tras agotar el tope."
+    # La ÚLTIMA llamada (la de cierre_forzado) no debe incluir, como
+    # último mensaje de su input, una AIMessage con tool_calls sin
+    # ToolMessage de respuesta.
+    ultima_llamada = llm.mensajes_por_llamada[-1]
+    ultimo_mensaje_enviado = ultima_llamada[-1]
+    assert type(ultimo_mensaje_enviado).__name__ != "AIMessage" or not getattr(
+        ultimo_mensaje_enviado, "tool_calls", None
+    )
+
+
+def test_tope_duro_por_herramienta_bloquea_antes_de_agotar_el_turno(tmp_path):
+    """Diagnóstico en vivo (2026-11-06, ver MAX_CALLS_PER_TOOL en
+    graph.py): el modelo real llamó recuperar_documentos 4 veces seguidas
+    -reformulando la pregunta cada vez, por lo que la guarda de "llamada
+    idéntica" no lo bloqueó- y agotó el tope de iteraciones antes de
+    llegar a intentar otra herramienta. Este test prueba el tope DURO por
+    herramienta: la (MAX_CALLS_PER_TOOL + 1)-ésima llamada a la MISMA
+    herramienta, aunque tenga argumentos distintos cada vez, se bloquea
+    sin ejecutar la herramienta real -dejando presupuesto de iteraciones
+    para que el agente pueda llegar a otras herramientas-."""
+    script = [
+        ai_tool_call("recuperar_documentos", {"pregunta": f"variante {i}"}, f"call-{i}")
+        for i in range(MAX_CALLS_PER_TOOL + 1)
+    ] + [ai_final("Ya no puedo seguir buscando de esta forma.")]
+    deps = _deps(tmp_path, ScriptedToolCallingLLM(script))
+
+    result = run_agent_turn(
+        build_agent_graph(deps), deps, "pregunta que reformula sin parar", thread_id="sesion-tope-duro"
+    )
+
+    # El retriever real solo debió invocarse MAX_CALLS_PER_TOOL veces, no
+    # MAX_CALLS_PER_TOOL + 1: la última llamada quedó bloqueada antes de
+    # llegar a tool.invoke().
+    assert len(deps.retriever.calls) == MAX_CALLS_PER_TOOL
+    tool_messages = [m for m in result["messages"] if type(m).__name__ == "ToolMessage"]
+    assert any("Ya llamaste a recuperar_documentos" in m.content for m in tool_messages)
+    assert result["messages"][-1].content == "Ya no puedo seguir buscando de esta forma."
