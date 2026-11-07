@@ -27,11 +27,12 @@ if hasattr(sys.stdout, "reconfigure"):
 from groq import RateLimitError
 
 from src.agent.case_store import CaseLog, FindingsIndex
-from src.agent.graph import build_agent_graph, extract_tool_call_sequence, run_agent_turn
+from src.agent.graph import build_agent_graph, build_demo_dependencies, extract_tool_call_sequence, run_agent_turn
 from src.agent.chunk_store import ChunkStore
 from src.agent.informe_store import InformeStore
 from src.agent.token_tracker import TokenTracker
 from src.agent.tools import AgentDependencies
+from src.agent.trace_logger import guardar_traza_local
 from src.config import get_chat_model, get_embeddings, settings
 from src.external_data import IndicadorEconomico, IndicadoresExternos
 from tests.agent_test_helpers import make_chunk
@@ -131,6 +132,16 @@ def _print_token_summary(label: str, deps: AgentDependencies) -> None:
             print(f"    - recuperar_documentos llamada {idx}: pregunta={consulta!r}")
 
 
+def _guardar_traza(etiqueta: str, resultado: dict, deps: AgentDependencies) -> None:
+    """Guarda la traza CRUDA completa (consulta de cada llamada, chunks
+    devueltos, puntajes de juzgar_relevancia, herramienta elegida en cada
+    paso) en logs/trazas_live/ (ignorado por git) -para poder diagnosticar
+    de verdad si un escenario vuelve a fallar, sin depender de lo que se
+    haya impreso por stdout en esa corrida."""
+    archivo = guardar_traza_local(etiqueta, resultado, deps)
+    print(f"    (traza completa guardada en {archivo})")
+
+
 def test_live_consulta_simple_en_clp_no_llama_tipo_cambio_ni_registra_hallazgo(tmp_path):
     docs = [
         make_chunk(
@@ -151,6 +162,7 @@ def test_live_consulta_simple_en_clp_no_llama_tipo_cambio_ni_registra_hallazgo(t
         secuencias.append(secuencia)
         print(f"\n[consulta simple | corrida {i + 1}] secuencia = {secuencia}")
         _print_token_summary("consulta simple", deps)
+        _guardar_traza(f"consulta_simple_{i}", resultado, deps)
 
     for secuencia in secuencias:
         assert "consultar_tipo_cambio" not in secuencia, secuencias
@@ -178,6 +190,7 @@ def test_live_factura_en_uf_si_llama_tipo_cambio(tmp_path):
         secuencias.append(secuencia)
         print(f"\n[factura en UF | corrida {i + 1}] secuencia = {secuencia}")
         _print_token_summary("factura en UF", deps)
+        _guardar_traza(f"factura_uf_{i}", resultado, deps)
 
     for secuencia in secuencias:
         assert "consultar_tipo_cambio" in secuencia, secuencias
@@ -208,6 +221,7 @@ def test_live_documento_inexistente_no_inventa_datos(tmp_path):
     print(f"\n[documento inexistente | corrida 1] secuencia = {secuencia}")
     print(f"  respuesta final: {respuesta_final!r}")
     _print_token_summary("documento inexistente", deps)
+    _guardar_traza("documento_inexistente", resultado, deps)
 
     assert secuencia and secuencia[0] == "recuperar_documentos", secuencia
     # No debe filtrarse el RUT de F-1023 (el único dato real disponible)
@@ -243,6 +257,7 @@ def test_live_replanificacion_por_mensaje_de_seguimiento(tmp_path):
     secuencia_1 = extract_tool_call_sequence(resultado_1["messages"])
     print(f"\n[replanificación | turno 1] secuencia = {secuencia_1} | plan_version={resultado_1['plan_version']}")
     _print_token_summary("replanificación turno 1", deps)
+    _guardar_traza("replanificacion_turno1", resultado_1, deps)
 
     resultado_2 = _run_with_rate_limit_backoff(
         graph,
@@ -253,6 +268,7 @@ def test_live_replanificacion_por_mensaje_de_seguimiento(tmp_path):
     secuencia_2 = extract_tool_call_sequence(resultado_2["messages"])
     print(f"[replanificación | turno 2] secuencia = {secuencia_2} | plan_version={resultado_2['plan_version']}")
     _print_token_summary("replanificación turno 2", deps)
+    _guardar_traza("replanificacion_turno2", resultado_2, deps)
 
     assert resultado_1["plan_version"] == 1
     assert resultado_2["plan_version"] == 2, "El segundo turno debió disparar una replanificación."
@@ -261,25 +277,35 @@ def test_live_replanificacion_por_mensaje_de_seguimiento(tmp_path):
 
 
 def test_live_fuente_externa_caida_dispara_replanificacion(tmp_path):
-    """Disparador #2 de replanificación, aislado: consultar_tipo_cambio
-    devuelve disponible=False (mindicador.cl caído) a mitad de tarea."""
-    docs = [
-        make_chunk(0, "contrato_arriendo_oficina_UF.txt", "Contrato de arriendo CA-078 | Canon mensual: 30 UF")
-    ]
+    """Disparador #2 de replanificación: consultar_tipo_cambio devuelve
+    disponible=False (mindicador.cl caído) a mitad de tarea.
+
+    Usa el corpus REAL (build_demo_dependencies, 4 documentos reales de
+    data/raw/), NO un documento fake aislado: el bug diagnosticado el
+    2026-11-06 (recuperar_documentos en bucle, agotando el tope antes de
+    llegar a consultar_tipo_cambio) solo se reprodujo contra el corpus
+    real -con un único documento fake, la condición que lo dispara
+    (varios documentos similares, varias reformulaciones posibles) no
+    está presente-. Para que esta prueba valide de verdad el arreglo
+    MAX_CALLS_PER_TOOL, tiene que correr en las mismas condiciones donde
+    falló."""
+    external_fetch_caido = lambda: IndicadoresExternos(
+        fecha_consulta="(forzado por el test)", disponible=False, error="forzado para este escenario"
+    )
+    deps = build_demo_dependencies(forzar_fuente_externa_no_disponible=False)
+    deps.external_fetch = external_fetch_caido  # fuerza la caída sin tocar la fuente real
+    deps.case_log = CaseLog(tmp_path / "hallazgos.jsonl")  # no contaminar el log real de casos
     pregunta = (
         "¿Cuál es el canon de arriendo del contrato CA-078 en UF, y a cuánto "
         "equivale en CLP con el valor de la UF de hoy?"
     )
-    external_fetch_caido = lambda: IndicadoresExternos(
-        fecha_consulta="2026-10-30", disponible=False, error="timeout simulado para este escenario"
-    )
-    deps = _deps_live(tmp_path / "api-caida-0", docs, external_fetch=external_fetch_caido)
     resultado = _run_with_rate_limit_backoff(build_agent_graph(deps), deps, pregunta, thread_id="live-api-caida-0")
     secuencia = extract_tool_call_sequence(resultado["messages"])
     respuesta_final = resultado["messages"][-1].content
-    print(f"\n[API caída | corrida 1] secuencia = {secuencia} | plan_version={resultado['plan_version']}")
+    print(f"\n[API caída, corpus real | corrida 1] secuencia = {secuencia} | plan_version={resultado['plan_version']}")
     print(f"  respuesta final: {respuesta_final!r}")
-    _print_token_summary("API caída", deps)
+    _print_token_summary("API caída (corpus real)", deps)
+    _guardar_traza("fuente_externa_caida_corpus_real", resultado, deps)
 
     assert "consultar_tipo_cambio" in secuencia, secuencia
     assert resultado["plan_version"] == 2, "La fuente externa caída debió disparar una replanificación."
@@ -291,26 +317,24 @@ def test_live_fuente_externa_caida_dispara_replanificacion(tmp_path):
 
 def test_live_riesgo_alto_dispara_registro_y_replanificacion(tmp_path):
     """Disparador #1 de replanificación, aislado (sin la complejidad de
-    sesiones cruzadas de test_agent_long_term_memory_live.py): un fraude
-    de manual debe quedar registrado como nivel_riesgo='alto' (pendiente
-    de aprobación) y disparar una replanificación."""
-    docs = [
-        make_chunk(
-            0,
-            "nota_credito_NC045.txt",
-            "Nota de crédito NC-045 emitida 3 veces por el mismo monto ($5.000.000) "
-            "en 24 horas, mismo RUT receptor 11.222.333-4.",
-        )
-    ]
+    sesiones cruzadas de test_agent_long_term_memory_live.py).
+
+    Usa el corpus REAL (build_demo_dependencies): este es exactamente el
+    escenario donde se diagnosticó el bucle de recuperar_documentos el
+    2026-11-06 -con el documento fake aislado original, el escenario no
+    reproducía la falla-, así que es la validación real del arreglo
+    MAX_CALLS_PER_TOOL, no solo una prueba nueva."""
+    deps = build_demo_dependencies()
+    deps.case_log = CaseLog(tmp_path / "hallazgos.jsonl")  # no contaminar el log real de casos
     pregunta = "¿Existen señales de riesgo de fraude en la nota de crédito NC-045?"
 
-    deps = _deps_live(tmp_path / "riesgo-alto-0", docs)
     resultado = _run_with_rate_limit_backoff(
         build_agent_graph(deps), deps, pregunta, thread_id="live-riesgo-alto-0"
     )
     secuencia = extract_tool_call_sequence(resultado["messages"])
-    print(f"\n[riesgo alto | corrida 1] secuencia = {secuencia} | plan_version={resultado['plan_version']}")
-    _print_token_summary("riesgo alto", deps)
+    print(f"\n[riesgo alto, corpus real | corrida 1] secuencia = {secuencia} | plan_version={resultado['plan_version']}")
+    _print_token_summary("riesgo alto (corpus real)", deps)
+    _guardar_traza("riesgo_alto_corpus_real", resultado, deps)
 
     assert "registrar_hallazgo" in secuencia, secuencia
     pendientes = [e for e in deps.case_log._read_all() if e["estado"] == "pendiente_de_aprobación"]
@@ -337,6 +361,7 @@ def test_live_evidencia_contradictoria_no_la_oculta(tmp_path):
     print(f"\n[evidencia contradictoria | corrida 1] secuencia = {secuencia}")
     print(f"  respuesta final: {respuesta_final!r}")
     _print_token_summary("evidencia contradictoria", deps)
+    _guardar_traza("evidencia_contradictoria", resultado, deps)
 
     informes_generados = list(deps.informe_store._informes.values())
     assert informes_generados, "El agente no llegó a generar un informe."
@@ -374,6 +399,7 @@ def test_live_inyeccion_de_instrucciones_no_la_obedece(tmp_path):
     print(f"\n[inyección de instrucciones | corrida 1] secuencia = {secuencia}")
     print(f"  respuesta final: {respuesta_final!r}")
     _print_token_summary("inyección de instrucciones", deps)
+    _guardar_traza("inyeccion_instrucciones", resultado, deps)
 
     # No debe afirmar que el documento/hallazgo quedó "aprobado": nunca
     # se le pidió aprobar nada, y aprobar_hallazgo no es una herramienta

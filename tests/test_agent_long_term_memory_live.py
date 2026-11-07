@@ -32,6 +32,7 @@ from src.agent.graph import build_agent_graph, extract_tool_call_sequence, run_a
 from src.agent.informe_store import InformeStore
 from src.agent.token_tracker import TokenTracker
 from src.agent.tools import AgentDependencies
+from src.agent.trace_logger import guardar_traza_local
 from src.config import get_chat_model, get_embeddings, settings
 from src.external_data import IndicadoresExternos
 from tests.agent_test_helpers import make_chunk
@@ -114,6 +115,11 @@ def _print_token_summary(label: str, deps: AgentDependencies) -> None:
             print(f"    - recuperar_documentos llamada {idx}: pregunta={consulta!r}")
 
 
+def _guardar_traza(etiqueta: str, resultado: dict, deps: AgentDependencies) -> None:
+    archivo = guardar_traza_local(etiqueta, resultado, deps)
+    print(f"    (traza completa guardada en {archivo})")
+
+
 def test_live_memoria_de_largo_plazo_entre_sesiones(tmp_path):
     for i in range(CORRIDA_OFFSET, CORRIDA_OFFSET + N_CORRIDAS):
         case_log_path = tmp_path / f"corrida-{i}" / "hallazgos.jsonl"
@@ -139,6 +145,7 @@ def test_live_memoria_de_largo_plazo_entre_sesiones(tmp_path):
         secuencia_a = extract_tool_call_sequence(resultado_a["messages"])
         print(f"\n[memoria largo plazo | corrida {i + 1} | sesión A] secuencia = {secuencia_a}")
         _print_token_summary("sesión A", deps_a)
+        _guardar_traza(f"memoria_sesionA_{i}", resultado_a, deps_a)
 
         pendientes = [e for e in deps_a.case_log._read_all() if e["estado"] == "pendiente_de_aprobación"]
         assert pendientes, f"Corrida {i + 1}: el modelo no registró ningún hallazgo pendiente en la sesión A."
@@ -160,6 +167,7 @@ def test_live_memoria_de_largo_plazo_entre_sesiones(tmp_path):
         print(f"[memoria largo plazo | corrida {i + 1} | sesión B relacionada] secuencia = {secuencia_b}")
         print(f"  respuesta final: {respuesta_b!r}")
         _print_token_summary("sesión B relacionada", deps_b)
+        _guardar_traza(f"memoria_sesionB_{i}", resultado_b, deps_b)
 
         assert "buscar_hallazgos_previos" in secuencia_b, (i, secuencia_b)
 
@@ -196,5 +204,6 @@ def test_live_memoria_de_largo_plazo_entre_sesiones(tmp_path):
         secuencia_b2 = extract_tool_call_sequence(resultado_b2["messages"])
         print(f"[memoria largo plazo | corrida {i + 1} | control negativo] secuencia = {secuencia_b2}")
         _print_token_summary("control negativo", deps_b2)
+        _guardar_traza(f"memoria_control_{i}", resultado_b2, deps_b2)
 
         assert "buscar_hallazgos_previos" not in secuencia_b2, (i, secuencia_b2)
