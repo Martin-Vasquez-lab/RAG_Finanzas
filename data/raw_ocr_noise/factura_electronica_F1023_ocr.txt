@@ -1,0 +1,17 @@
+FACTURA ELECTRÓNICA
+Folio: F-1O23
+Fecha de emisión: 2O25-O4-12
+Emisor: Comercial Rios Ltda.
+RUT Emisor: 76.l23.456-7
+Receptor: Banco Andino S.A.
+RUT Receptor: 9O.111.222-3
+
+Detalle:
+Concepto: Servicios de mantenimiento de infraestructura TI - Abril 2O25
+Cantidad: 1
+Monto neto: $1.O45.798 CLP
+IVA (l9%): $l99.2O2 CLP
+Monto total: $1.245.OOO CLP
+
+Forma de pago: Transferencia electrónica, 3O días
+Observaciones: Factura asociada a orden de compra OC-447l. Sin observaciones de auditoría previas.

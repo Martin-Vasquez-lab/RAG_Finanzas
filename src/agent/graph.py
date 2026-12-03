@@ -243,15 +243,40 @@ class AgentGraphBuilder:
         )
 
     def _generar_pasos_plan(self, contexto: str, label: str) -> list:
+        intentos = 0
+
+        def _invocar_contado():
+            nonlocal intentos
+            intentos += 1
+            return self._plan_chain.invoke({"contexto": contexto})
+
         start = time.perf_counter()
-        response = invoke_with_retry(
-            lambda: self._plan_chain.invoke({"contexto": contexto}),
-            is_empty=_is_empty_text_response,
-            max_retries=self.deps.max_retries,
-            backoff_seconds=self.deps.retry_backoff_seconds,
-        )
+        try:
+            response = invoke_with_retry(
+                _invocar_contado,
+                is_empty=_is_empty_text_response,
+                max_retries=self.deps.max_retries,
+                backoff_seconds=self.deps.retry_backoff_seconds,
+            )
+        except Exception as exc:
+            if self.deps.tracer is not None:
+                self.deps.tracer.log_event(
+                    label,
+                    "llm_call",
+                    status="error",
+                    error_type=type(exc).__name__,
+                    retry_count=max(intentos - 1, 0),
+                    latency_seconds=time.perf_counter() - start,
+                )
+            raise
+
+        latency = time.perf_counter() - start
         if self.deps.token_tracker is not None:
-            self.deps.token_tracker.record(label, response, time.perf_counter() - start)
+            self.deps.token_tracker.record(label, response, latency)
+        if self.deps.tracer is not None:
+            self.deps.tracer.log_llm_call(
+                label, response, latency, settings.groq_chat_model, retry_count=max(intentos - 1, 0)
+            )
         try:
             return _plan_parser.parse(response.content).pasos
         except Exception:  # noqa: BLE001 - seguir sin plan es preferible a tumbar el turno
@@ -342,6 +367,15 @@ class AgentGraphBuilder:
                 response = self._llm_with_tools.invoke(messages)
                 break
             except RateLimitError:
+                if self.deps.tracer is not None:
+                    self.deps.tracer.log_event(
+                        "llm_node",
+                        "llm_call",
+                        status="error",
+                        error_type="RateLimitError",
+                        retry_count=attempt,
+                        latency_seconds=time.perf_counter() - start,
+                    )
                 raise
             except Exception as exc:  # noqa: BLE001 - error de generación del proveedor, no de una herramienta
                 last_exc = exc
@@ -357,11 +391,24 @@ class AgentGraphBuilder:
                     ]
 
         if response is None:
+            if self.deps.tracer is not None:
+                self.deps.tracer.log_event(
+                    "llm_node",
+                    "llm_call",
+                    status="error",
+                    error_type=type(last_exc).__name__ if last_exc else "respuesta_vacia",
+                    retry_count=MAX_LLM_GENERATION_RETRIES,
+                    latency_seconds=time.perf_counter() - start,
+                )
             response = AIMessage(
                 content=f"No se pudo completar este paso tras {MAX_LLM_GENERATION_RETRIES + 1} intentos: {last_exc}"
             )
-        elif self.deps.token_tracker is not None:
-            self.deps.token_tracker.record("llm_node", response, time.perf_counter() - start)
+        else:
+            latency = time.perf_counter() - start
+            if self.deps.token_tracker is not None:
+                self.deps.token_tracker.record("llm_node", response, latency)
+            if self.deps.tracer is not None:
+                self.deps.tracer.log_llm_call("llm_node", response, latency, settings.groq_chat_model)
 
         return {
             "messages": [response],
@@ -378,12 +425,14 @@ class AgentGraphBuilder:
         for tool_call in last_ai.tool_calls:
             signature = _tool_call_signature(tool_call)
             nombre = tool_call["name"]
+            start = time.perf_counter()
             if signature == last_call:
                 payload = {
                     "error": "Llamada idéntica (misma herramienta, mismos argumentos) a la "
                     "inmediatamente anterior; no se vuelve a ejecutar. Cambia de herramienta, "
                     "de argumentos, o concluye con la respuesta disponible."
                 }
+                self._trace_tool(nombre, start, status="error", error_type="llamada_repetida")
             elif conteo.get(nombre, 0) >= MAX_CALLS_PER_TOOL:
                 # Tope DURO por herramienta (no solo la guarda de llamada
                 # idéntica): evita que reformular la misma búsqueda agote
@@ -394,16 +443,40 @@ class AgentGraphBuilder:
                     "No la llames de nuevo: usa otra herramienta con la información que ya tienes, "
                     "o concluye explicando qué no pudiste determinar."
                 }
+                self._trace_tool(nombre, start, status="error", error_type="tope_llamadas_por_herramienta")
             else:
                 tool = self._tools_by_name[nombre]
-                payload = tool.invoke(tool_call["args"])
+                try:
+                    payload = tool.invoke(tool_call["args"])
+                except RateLimitError:
+                    self._trace_tool(nombre, start, status="error", error_type="RateLimitError")
+                    raise
                 last_call = signature
                 conteo[nombre] = conteo.get(nombre, 0) + 1
+                error_logico = isinstance(payload, dict) and "error" in payload
+                fuente_no_disponible = isinstance(payload, dict) and payload.get("disponible") is False
+                if error_logico:
+                    self._trace_tool(nombre, start, status="error", error_type="error_herramienta")
+                elif fuente_no_disponible:
+                    self._trace_tool(nombre, start, status="error", error_type="fuente_externa_no_disponible")
+                else:
+                    self._trace_tool(nombre, start, status="ok")
             tool_messages.append(
                 ToolMessage(content=json.dumps(payload, ensure_ascii=False, default=str), tool_call_id=tool_call["id"])
             )
 
         return {"messages": tool_messages, "last_tool_call": last_call, "tool_call_counts": conteo}
+
+    def _trace_tool(self, nombre: str, start: float, *, status: str, error_type: str | None = None) -> None:
+        if self.deps.tracer is None:
+            return
+        self.deps.tracer.log_event(
+            nombre,
+            "tool",
+            status=status,
+            error_type=error_type,
+            latency_seconds=time.perf_counter() - start,
+        )
 
     def route_after_llm(self, state: AgentState) -> str:
         last = state["messages"][-1]
@@ -445,13 +518,27 @@ class AgentGraphBuilder:
             )
         ]
         start = time.perf_counter()
-        response = self.deps.llm.invoke(mensajes)  # sin bind_tools: fuerza texto plano
+        try:
+            response = self.deps.llm.invoke(mensajes)  # sin bind_tools: fuerza texto plano
+        except Exception as exc:
+            if self.deps.tracer is not None:
+                self.deps.tracer.log_event(
+                    "cierre_forzado",
+                    "llm_call",
+                    status="error",
+                    error_type=type(exc).__name__,
+                    latency_seconds=time.perf_counter() - start,
+                )
+            raise
         if not getattr(response, "content", "").strip():
             response = AIMessage(
                 content="No se pudo completar el análisis dentro del límite de pasos de este turno."
             )
+        latency = time.perf_counter() - start
         if self.deps.token_tracker is not None:
-            self.deps.token_tracker.record("cierre_forzado", response, time.perf_counter() - start)
+            self.deps.token_tracker.record("cierre_forzado", response, latency)
+        if self.deps.tracer is not None:
+            self.deps.tracer.log_llm_call("cierre_forzado", response, latency, settings.groq_chat_model)
         return {"messages": [response]}
 
     def route_after_tools(self, state: AgentState) -> str:

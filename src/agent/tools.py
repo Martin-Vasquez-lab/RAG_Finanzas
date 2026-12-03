@@ -80,6 +80,11 @@ class AgentDependencies:
     # usado para docs/evidencia_pruebas.md. None = no registra nada
     # (compatibilidad con los tests deterministas, que no lo necesitan).
     token_tracker: Any = None
+    # Opcional (EP3): si se provee, cada llamada al LLM y cada ejecución de
+    # herramienta deja un evento estructurado en logs/traces.jsonl (ver
+    # src/observability/tracer.py). None = no registra nada (mismo criterio
+    # que token_tracker: no cambia el comportamiento del agente).
+    tracer: Any = None
 
     def __post_init__(self) -> None:
         if self.planner_llm is None:
@@ -110,16 +115,49 @@ def _is_empty_response(response: Any) -> bool:
 
 def _invoke_and_record(deps: AgentDependencies, label: str, call: Callable[[], Any]) -> Any:
     """`invoke_with_retry` + medición de latencia + registro en
-    `deps.token_tracker` (si existe). Único punto donde las 3 cadenas
-    internas que llaman al LLM (juzgar_relevancia, generar_informe,
+    `deps.token_tracker`/`deps.tracer` (si existen). Único punto donde las
+    3 cadenas internas que llaman al LLM (juzgar_relevancia, generar_informe,
     verificar_afirmaciones) invocan, para no repetir el cronometraje en
-    cada una."""
+    cada una.
+
+    `intentos` cuenta las ejecuciones reales de `call()` sin modificar
+    `invoke_with_retry` (que no expone ese conteo): se envuelve `call` en un
+    closure que solo incrementa un contador, el comportamiento de reintento
+    es exactamente el mismo."""
+    intentos = 0
+
+    def _call_contado() -> Any:
+        nonlocal intentos
+        intentos += 1
+        return call()
+
     start = time.perf_counter()
-    response = invoke_with_retry(
-        call, is_empty=_is_empty_response, max_retries=deps.max_retries, backoff_seconds=deps.retry_backoff_seconds
-    )
+    try:
+        response = invoke_with_retry(
+            _call_contado,
+            is_empty=_is_empty_response,
+            max_retries=deps.max_retries,
+            backoff_seconds=deps.retry_backoff_seconds,
+        )
+    except Exception as exc:
+        if deps.tracer is not None:
+            deps.tracer.log_event(
+                label,
+                "llm_call",
+                status="error",
+                error_type=type(exc).__name__,
+                retry_count=max(intentos - 1, 0),
+                latency_seconds=time.perf_counter() - start,
+            )
+        raise
+
+    latency = time.perf_counter() - start
     if deps.token_tracker is not None:
-        deps.token_tracker.record(label, response, time.perf_counter() - start)
+        deps.token_tracker.record(label, response, latency)
+    if deps.tracer is not None:
+        deps.tracer.log_llm_call(
+            label, response, latency, settings.groq_chat_model, retry_count=max(intentos - 1, 0)
+        )
     return response
 
 
