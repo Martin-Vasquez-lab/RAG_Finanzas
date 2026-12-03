@@ -1,4 +1,4 @@
-# RAG_Finanzas — Agente RAG de Auditoría Financiera (EP1 + EP2 - ISY0101)
+# RAG_Finanzas — Agente RAG de Auditoría Financiera (EP1 + EP2 + EP3 - ISY0101/ISY1010)
 
 Proyecto académico de la Evaluación Parcial N°1 de **Ingeniería de Soluciones
 con IA (ISY0101)**: un agente basado en LLM + RAG para apoyar al Departamento
@@ -488,6 +488,63 @@ de las aserciones automáticas.
 escenario, con fecha y hora): ver
 [`docs/evidencia_pruebas.md`](docs/evidencia_pruebas.md) — en progreso, se
 completa a medida que se ejecutan las corridas `live` del agente.
+
+## Observabilidad (EP3)
+
+Capa OPCIONAL sobre el agente de EP2 (`AgentDependencies.tracer`, igual
+criterio que `token_tracker`: si es `None`, nada cambia ni se registra).
+Cuando se conecta, cada llamada al LLM (planner, replanner, `llm_node`,
+`cierre_forzado`, y las 3 cadenas internas de las herramientas que llaman
+al modelo) y cada ejecución de herramienta deja un evento estructurado en
+`logs/traces.jsonl` (carpeta `logs/` ignorada por git): `run_id`,
+`scenario`, `session_id`, `step`, tipo (`llm_call`/`tool`), estado
+(`ok`/`error`), tipo de error, reintentos, tokens, costo estimado y
+latencia. Por defecto enmascara RUT y montos en cualquier texto logueado
+(`src/observability/tracer.py::mask_sensitive`); desactivarlo
+(`mask_pii=False`) es solo para depuración local.
+
+**Generar trazas** — conectar un `Tracer` a las mismas dependencias que ya
+arma `build_demo_dependencies()` (ver `src/agent/graph.py`):
+
+```python
+from src.agent.graph import build_agent_graph, build_demo_dependencies, run_agent_turn
+from src.observability.tracer import Tracer
+
+deps = build_demo_dependencies()
+deps.tracer = Tracer(scenario="caso_base", session_id="demo-1")
+run_agent_turn(build_agent_graph(deps), deps, "¿Cuál es el monto total de la factura F-1023?", thread_id="demo-1")
+```
+
+**Analizar los logs** (cuellos de botella por latencia, paso que más
+tokens consume, tasa de error y reintentos — solo hallazgos objetivos de
+los datos; las propuestas de mejora las redacta el equipo a mano, ver
+IE7 de la pauta):
+
+```bash
+python -m src.observability.analyze_logs   # escribe docs/analisis_logs.md
+```
+
+**Dashboard** (KPIs, latencia por paso, tokens/costo por escenario, línea
+de tiempo de errores, consistencia de secuencia de herramientas entre
+corridas repetidas, explorador de traza por `run_id`):
+
+```bash
+streamlit run dashboard/app.py
+```
+
+Boceto de la interfaz: [`docs/boceto_dashboard.svg`](docs/boceto_dashboard.svg).
+Diagrama de arquitectura del agente con la capa de observabilidad:
+[`docs/agent_architecture.mmd`](docs/agent_architecture.mmd).
+
+**Métricas** (`src/observability/obs_metrics.py`, IL3.1): latencia
+p50/p95, tasa de error, reintentos y uso de recursos se calculan desde
+`logs/traces.jsonl` (funcionan igual con el enmascarado activo). Precisión
+(exact-match de RUT/monto/nivel de riesgo contra
+[`tests/ground_truth.json`](tests/ground_truth.json)) y consistencia
+entre corridas repetidas de la misma pregunta se calculan aparte, desde
+el resultado real de la corrida -nunca desde el log enmascarado-, y se
+reportan en
+[`docs/evidencia_observabilidad.md`](docs/evidencia_observabilidad.md).
 
 ## Uso de Inteligencia Artificial en este proyecto
 

@@ -1,0 +1,21 @@
+graph TD
+    START((START)) -->|"primera pregunta de la sesión"| PLANNER[planner]
+    START -->|"pregunta de seguimiento,\nla sesión ya tiene un plan"| REPLANNER[replanner]
+    PLANNER --> LLM["llm\n(bind_tools, 7 herramientas)"]
+    LLM -->|"tool_calls Y\niteration menor a 8 Y\ntokens menor a 20k"| TOOLS["tools\n(ejecuta; bloquea llamada idéntica\nconsecutiva; tope MAX_CALLS_PER_TOOL=3)"]
+    LLM -->|"sin tool_calls"| END((END))
+    LLM -->|"tope de iteraciones/tokens\nalcanzado, con tool_calls pendientes"| CIERRE["cierre_forzado\n(responde en texto plano,\nsin herramientas)"]
+    CIERRE --> END
+    TOOLS -->|"riesgo alto o\nfuente externa caída"| REPLANNER
+    TOOLS -->|"caso normal"| LLM
+    REPLANNER --> LLM
+
+    %% Capa de observabilidad (EP3, opcional vía AgentDependencies.tracer) %%
+    PLANNER -.->|"evento llm_call"| TRACER[["Tracer\nsrc/observability/tracer.py"]]
+    LLM -.->|"evento llm_call"| TRACER
+    TOOLS -.->|"evento tool\n(1 por herramienta ejecutada)"| TRACER
+    REPLANNER -.->|"evento llm_call"| TRACER
+    CIERRE -.->|"evento llm_call"| TRACER
+    TRACER -.-> JSONL[("logs/traces.jsonl")]
+    JSONL -.-> ANALYZE["analyze_logs.py\n(cuellos de botella,\ntasa de error)"]
+    JSONL -.-> DASH["dashboard/app.py\n(Streamlit)"]
