@@ -56,5 +56,7 @@ docs/guion_video_presentacion.md
 # --- Jupyter ------------------------------------------------------------------- #
 .ipynb_checkpoints/
 
-# --- Trazas crudas de corridas live del agente (diagnóstico local, EP2) ------ #
-logs/
+# --- Trazas crudas de corridas live del agente (diagnóstico local, EP2/EP3) -- #
+logs/*
+# Excepción: muestra pequeña y enmascarada para el dashboard sin gastar API (EP3).
+!logs/sample_traces.jsonl

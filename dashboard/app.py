@@ -32,16 +32,27 @@ from src.observability.obs_metrics import (
 )
 from src.observability.tracer import TRACES_PATH, leer_traces
 
+SAMPLE_TRACES_PATH = TRACES_PATH.parent / "sample_traces.jsonl"
+
 st.set_page_config(page_title="Observabilidad del agente — EP3", layout="wide")
 st.title("Observabilidad del agente de auditoría (EP3)")
-st.caption(f"Fuente: `{TRACES_PATH}`")
 
-eventos = leer_traces(TRACES_PATH)
+usando_muestra = not TRACES_PATH.exists()
+fuente = SAMPLE_TRACES_PATH if usando_muestra else TRACES_PATH
+st.caption(f"Fuente: `{fuente}`")
+if usando_muestra:
+    st.warning(
+        "`logs/traces.jsonl` no existe todavía: mostrando la muestra pequeña y "
+        "enmascarada `logs/sample_traces.jsonl` (no gasta API). Corre un escenario "
+        "con un `Tracer` conectado para ver datos reales."
+    )
+
+eventos = leer_traces(fuente)
 
 if not eventos:
     st.info(
-        "Todavía no hay eventos en `logs/traces.jsonl`. Corre al menos un "
-        "escenario con un `Tracer` conectado a `AgentDependencies` "
+        "Todavía no hay eventos en `logs/traces.jsonl` ni en la muestra. Corre al "
+        "menos un escenario con un `Tracer` conectado a `AgentDependencies` "
         "(ver `python -m src.agent.graph` o los tests `live`) y recarga esta página."
     )
     st.stop()

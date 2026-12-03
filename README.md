@@ -532,6 +532,11 @@ corridas repetidas, explorador de traza por `run_id`):
 streamlit run dashboard/app.py
 ```
 
+Si `logs/traces.jsonl` no existe (por ejemplo, clonando el repo sin correr el
+agente), el dashboard usa automáticamente la muestra pequeña y enmascarada
+versionada en [`logs/sample_traces.jsonl`](logs/sample_traces.jsonl) y lo
+indica con un aviso en pantalla — así se puede ver el dashboard sin gastar API.
+
 Boceto de la interfaz: [`docs/boceto_dashboard.svg`](docs/boceto_dashboard.svg).
 Diagrama de arquitectura del agente con la capa de observabilidad:
 [`docs/agent_architecture.mmd`](docs/agent_architecture.mmd).
