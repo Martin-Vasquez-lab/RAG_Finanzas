@@ -1,44 +1,44 @@
 # Análisis de logs del agente (EP3)
 
-Generado desde 132 eventos reales en `logs/traces.jsonl`.
+Generado desde 227 eventos reales en `logs/traces.jsonl`.
 
 ## Latencia por paso (p50/p95, segundos)
 
 | Paso | n | p50 (s) | p95 (s) |
 |---|---|---|---|
-| llm_node | 50 | 9.8249 | 27.6722 |
-| generar_informe | 2 | 10.4842 | 10.4854 |
-| juzgar_relevancia | 37 | 0.646 | 7.8627 |
+| llm_node | 83 | 11.0176 | 29.8828 |
+| generar_informe | 6 | 10.4842 | 23.3856 |
+| cierre_forzado | 3 | 18.9755 | 19.736 |
+| juzgar_relevancia | 67 | 0.7161 | 9.6055 |
 | verificar_afirmaciones | 2 | 3.1338 | 3.1382 |
-| planner | 9 | 1.6096 | 1.8589 |
+| planner | 15 | 1.6096 | 2.043 |
 | replanner | 1 | 1.7307 | 1.7307 |
-| cierre_forzado | 1 | 1.2476 | 1.2476 |
-| recuperar_documentos | 28 | 0.0166 | 0.1068 |
-| buscar_hallazgos_previos | 2 | 0.0008 | 0.001 |
+| recuperar_documentos | 46 | 0.0157 | 0.1175 |
+| buscar_hallazgos_previos | 4 | 0.0008 | 0.001 |
 
-**Cuello de botella (mayor p95):** `llm_node` (27.6722 s, n=50).
+**Cuello de botella (mayor p95):** `llm_node` (29.8828 s, n=83).
 
 ## Tokens consumidos por paso (llamadas al LLM)
 
 | Paso | Tokens totales (entrada + salida) |
 |---|---|
-| llm_node | 145388 |
-| juzgar_relevancia | 17490 |
-| planner | 10090 |
-| generar_informe | 3377 |
-| cierre_forzado | 2906 |
+| llm_node | 241436 |
+| juzgar_relevancia | 31719 |
+| planner | 17252 |
+| generar_informe | 10173 |
+| cierre_forzado | 8491 |
 | verificar_afirmaciones | 2228 |
 | replanner | 1245 |
 
-**Paso que más tokens consume:** `llm_node` (145388 tokens).
+**Paso que más tokens consume:** `llm_node` (241436 tokens).
 
 ## Errores
 
-- Total de pasos registrados: 132
-- Pasos con error: 6 (tasa: 4.55%)
+- Total de pasos registrados: 227
+- Pasos con error: 12 (tasa: 5.29%)
 - Por tipo de error:
-  - `tope_llamadas_por_herramienta`: 5
-  - `RateLimitError`: 1
+  - `tope_llamadas_por_herramienta`: 8
+  - `RateLimitError`: 4
 
 ## Reintentos
 
@@ -55,6 +55,7 @@ Generado desde 132 eventos reales en `logs/traces.jsonl`.
 | documento_ruido_ocr | 6 | 3 | 10078 | 1658 | 0.002755 | 6.8604 |
 | fuente_externa_caida | 11 | 5 | 19911 | 1571 | 0.004165 | 63.755 |
 | memoria_largo_plazo | 13 | 6 | 26410 | 2661 | 0.005957 | 82.6774 |
+| parafraseadas | 67 | 28 | 117227 | 12593 | 0.027029 | 716.402 |
 
 ## Propuestas
 

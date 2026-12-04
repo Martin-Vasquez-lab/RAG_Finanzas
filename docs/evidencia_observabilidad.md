@@ -192,20 +192,74 @@ fondo (no confiar en un `juzgar_relevancia` ya exitoso, sea documento
 "factura", "nota de crédito" o "contrato") le impide siquiera llegar al
 paso que se quería observar.
 
-**Resumen de los 5 hallazgos de hoy:** en 5 de 6 preguntas "no triviales"
-(NC-045 ground_truth, Q2-2025 ground_truth, NC-045 memoria, F-1023 con
-ruido OCR, CA-078 fuente externa caída), el agente obtuvo un filtrado
-PERFECTO de `juzgar_relevancia` (score 10/10) y aun así no procedió
-limpiamente a la herramienta siguiente (`generar_informe` o
-`consultar_tipo_cambio`), perdiendo tiempo/tokens en búsquedas
-redundantes hasta rendirse o agotar el presupuesto del turno. Solo
-F-1023 sin ruido (tanda 1) se comportó como se esperaba. Es el hallazgo
-central de observabilidad de hoy (IL3.2) -queda para que el equipo
-decida, a mano, cómo abordarlo en el informe (p.ej. reforzar en el
-prompt: "si juzgar_relevancia ya te devolvió chunk_ids_relevantes no
-vacío, procede con esos chunk_ids a tu siguiente paso -generar_informe o
+**Resumen de los 5 hallazgos del primer día (2026-12-03, tandas 1-4):**
+en 5 de 6 preguntas "no triviales" (NC-045 ground_truth, Q2-2025
+ground_truth, NC-045 memoria, F-1023 con ruido OCR, CA-078 fuente
+externa caída), el agente obtuvo un filtrado PERFECTO de
+`juzgar_relevancia` (score 10/10) y aun así no procedió limpiamente a la
+herramienta siguiente (`generar_informe` o `consultar_tipo_cambio`),
+perdiendo tiempo/tokens en búsquedas redundantes hasta rendirse o agotar
+el presupuesto del turno. Solo F-1023 sin ruido (tanda 1) se comportó
+como se esperaba. Ver Tanda 5 abajo para las 2 repeticiones adicionales
+encontradas con las preguntas parafraseadas. Es el hallazgo central de
+observabilidad del proyecto (IL3.2) -queda para que el equipo decida, a
+mano, cómo abordarlo en el informe (p.ej. reforzar en el prompt: "si
+juzgar_relevancia ya te devolvió chunk_ids_relevantes no vacío, procede
+con esos chunk_ids a tu siguiente paso -generar_informe o
 consultar_tipo_cambio según corresponda- en vez de repetir
 recuperar_documentos").
+
+### Tanda 5 — Preguntas parafraseadas, consistencia (2026-12-03)
+
+Diseño: 2 parafraseos por cada una de las 3 preguntas de
+`tests/ground_truth.json` (6 corridas), `scenario="parafraseadas"`,
+sesión nueva por corrida. Antes de correr, se estimó el cupo diario
+restante en ~8,6% (desde el ~91% ya consumido en las tandas 1-4) -ver
+nota de la Tanda 1-4 más abajo (§5)-, lo que no alcanzaba ni para la
+versión reducida de 3 corridas. Una primera corrida de prueba
+(F-1023-p1) confirmó que **el cupo diario de Groq ya se había
+reiniciado** (consumió 32.624 tokens sin error), así que se continuó con
+la tanda completa.
+
+| Corrida | Resultado | Tokens in/out | Costo (USD) | Latencia (s) |
+|---|---|---|---|---|
+| F-1023-p1 | OK, correcto | 29.576 / 3.048 | 0.006722 | 146,7 |
+| F-1023-p2 | OK, correcto | 29.314 / 2.696 | 0.006419 | 183,8 |
+| NC-045-p1 | OK (sin error), pero **respuesta incorrecta** (sin informe) | 18.957 / 2.101 | 0.004419 | 99,4 |
+| NC-045-p2 | OK (sin error), pero **respuesta incorrecta** (sin informe) | 19.879 / 1.984 | 0.004470 | 108,7 |
+| Q2-2025-p1 | **`RateLimitError` real** (TPD: cupo diario agotado) | — | — | — |
+| Q2-2025-p2 | No se ejecutó (tanda detenida al tope diario) | — | — | — |
+
+Detalle de fallos reales (no simulados):
+
+- **NC-045-p1 (primer intento)**: falló con `RateLimitError` por **TPM**
+  (límite por minuto, no diario): *"Limit 8000, Used 4288, Requested
+  3844"*, al encadenar la 3ra corrida sin pausa. Se esperaron 70s y se
+  reintentó una sola vez (sin bucle), con éxito -esa es la corrida
+  reportada en la tabla-.
+- **Q2-2025-p1**: falló con `RateLimitError` por **TPD** (límite diario):
+  *"Limit 200000, Used 199447, Requested 1214"* -el cupo diario,
+  reiniciado para esta sesión, se volvió a agotar con el consumo de esta
+  misma tanda-. 8 eventos reales quedaron registrados antes del fallo
+  (planner, llm_node, recuperar_documentos, 3× juzgar_relevancia interno)
+  en `logs/traces.jsonl` con `run_id=obs-parafraseadas-Q2-2025-RESULTADO-p1`.
+  Q2-2025-p2 no se intentó: no quedaba margen razonable (~553 tokens).
+
+**Hallazgo: 2 repeticiones más del mismo patrón de fondo (ahora 7 en
+total en todo EP3).** NC-045-p1 y NC-045-p2 muestran la secuencia
+idéntica: `recuperar_documentos` → `juzgar_relevancia` (puntúa el chunk
+correcto, `nota_credito_NC045.txt`, con **score 10/10**) →
+`recuperar_documentos` ×2 más (redundante) → (NC-045-p2 además choca con
+el tope `MAX_CALLS_PER_TOOL`) → "No dispongo de esta información en los
+documentos auditados." -nunca se llamó a `generar_informe`-. Trazas
+completas: `logs/trazas_live/20261203-210055_parafraseadas_NC-045-p1.json`
+y `logs/trazas_live/20261203-210325_parafraseadas_NC-045-p2.json`.
+
+F-1023, en cambio, se comportó bien en ambas parafraseadas (igual que en
+la Tanda 1): secuencia `recuperar_documentos` → `juzgar_relevancia` →
+`recuperar_documentos` ×3 (redundante, activa el tope una vez) →
+`generar_informe` → `verificar_afirmaciones`, con respuesta final
+correcta pese a la redundancia.
 
 ## 3. Precisión (exact-match contra `tests/ground_truth.json`)
 
@@ -217,52 +271,92 @@ Tanda 1 (2026-12-03): de 3 preguntas, solo 1 (F-1023) generó un
 {'casos_comparados': 1, 'accuracy_por_campo': {'rut_emisor': 1.0, 'monto_total': 1.0, 'nivel_riesgo_fraude': 1.0}, 'accuracy_global': 1.0}
 ```
 
-100% sobre n=1 no es una cifra representativa -es, literalmente, la única
-corrida que pudo evaluarse-. No se recalcula ni se redondea hacia un
-resultado "mejor": se deja así, con la limitación explícita.
+Tanda 5, parafraseadas (2026-12-03): de las 4 corridas completadas sin
+error de infraestructura (F-1023-p1, F-1023-p2, NC-045-p1, NC-045-p2),
+solo las 2 de F-1023 generaron `InformeAuditoria`; las 2 de NC-045 no
+(ver §2, Tanda 5):
+
+```
+{'casos_comparados': 4, 'accuracy_por_campo': {'rut_emisor': 0.5, 'monto_total': 0.5, 'nivel_riesgo_fraude': 0.5}, 'accuracy_global': 0.5}
+```
+
+n=1 y n=4 son muestras pequeñas -no son cifras representativas del
+comportamiento general del agente, son exactamente lo que se pudo medir
+con las corridas reales disponibles hasta ahora-. No se recalculan ni se
+redondean hacia un resultado "mejor": se dejan así, con la limitación
+explícita.
 
 ## 4. Consistencia entre corridas repetidas
 
-Pendiente de corridas reales (misma pregunta y una parafraseada, N
-repeticiones por escenario). Se calcula con
-`src/observability/obs_metrics.py::consistency_rate`.
+Calculado con `src/observability/obs_metrics.py::consistency_rate` sobre
+las 2 parafraseadas de cada pregunta de la Tanda 5 (2026-12-03). Muestra
+pequeña (n=2 por pregunta) -mide si el agente dio el MISMO resultado en
+ambas corridas, no si ese resultado es correcto (eso es precisión, §3-:
+
+| Pregunta | Campo | n | Tasa de coincidencia | Valor más frecuente |
+|---|---|---|---|---|
+| F-1023 | RUT emisor | 2 | 1.0 | `76.123.456-7` |
+| F-1023 | Monto total | 2 | 1.0 | `1245000.0` |
+| F-1023 | Nivel de riesgo | 2 | 1.0 | `bajo` |
+| NC-045 | RUT receptor | 2 | 1.0 | `None` |
+| NC-045 | Monto total | 2 | 1.0 | `None` |
+| NC-045 | Nivel de riesgo | 2 | 1.0 | `None` |
+| Q2-2025 | (todos) | 0 | — (sin muestra: 1 corrida falló por `RateLimitError`, la otra no se ejecutó) | — |
+
+F-1023 es 100% consistente Y correcto (coincide con `ground_truth.json`
+en ambas parafraseadas). NC-045 es 100% consistente pero **incorrecto**:
+el agente da la MISMA no-respuesta ("No dispongo de esta información")
+en ambas parafraseadas, en vez de valores distintos entre sí -es
+consistencia de comportamiento (siempre falla igual), no de una
+respuesta correcta repetida-. Q2-2025 no tiene muestra suficiente (n=0
+corridas completas) para calcular consistencia.
 
 ## 5. Escenarios con variabilidad de datos (ver prompt de EP3)
 
-Pendientes, en el orden que se confirme con el equipo antes de gastar
-cuota de Groq:
-
 - [x] Caso base (2026-12-03, tanda 1 — 1/3 respondidas, ver §2)
-- [ ] Preguntas parafraseadas (consistencia) — pendiente por cupo, ver nota abajo
+- [x] Preguntas parafraseadas (consistencia) (2026-12-03, tanda 5 — 4/6 corridas completadas sin error de infraestructura, 2/6 no por cupo/rate limit, ver §2 y §4)
 - [x] Documento con ruido tipo OCR (2026-12-03, ver Tanda 3)
 - [x] Documento inexistente (2026-12-03, tanda 2 — correcto)
 - [x] Fuente externa caída (2026-12-03, tanda 4 — **no llegó a probarse de verdad**, ver hallazgo)
 - [x] Conversación larga con memoria (2026-12-03, tanda 2 — incompleto, ver hallazgo)
 
-**Parafraseadas, pendiente por cupo real (no por elección):** tras las 5
-tandas de hoy (2026-12-03) se llegó a ~182.700 tokens (~91% del tope
-diario real de Groq, ~200.000), dejando margen para como mucho 1 corrida
-más -las 6 que requiere esta tanda (2 parafraseos × 3 preguntas) no
-entraban sin arriesgar un `RateLimitError` real a mitad de corrida.
-Decisión explícita del equipo: parar aquí y dejarla para otra sesión con
-cupo fresco, en vez de forzar una corrida parcial que no alcanzaría a
-dar una tasa de consistencia completa.
+**Nota sobre el cupo entre tandas 1-4 y la tanda 5:** tras las tandas
+1-4 (2026-12-03) se había llegado a ~182.700 tokens (~91% del tope
+diario estimado de Groq, ~200.000), lo que llevó a parar esa sesión y
+dejar las parafraseadas para después. Al retomar (misma fecha,
+2026-12-03, sesión posterior), la primera corrida de prueba de la Tanda
+5 confirmó que el cupo diario ya se había reiniciado -se pudo gastar
+~33.000 tokens sin error-, así que se completó la tanda; el cupo diario
+volvió a agotarse hacia el final de esa misma tanda (ver §2, Tanda 5).
 
 ## 6. Resumen del día (2026-12-03)
 
-5 de 6 tandas live completadas (102 eventos reales en `logs/traces.jsonl`
-hoy, ~182.700 tokens, ~$0.038 USD). Dos resultados centrales:
+6 de 6 tandas live intentadas (Tanda 5 con 4/6 corridas completadas sin
+error de infraestructura). 227 eventos reales acumulados en
+`logs/traces.jsonl`, 312.544 tokens totales entre ambas sesiones del
+día, ~$0.0653 USD. Tres resultados centrales:
 
 1. **El arreglo `MAX_CALLS_PER_TOOL`/`cierre_forzado` del 2026-11-06 SÍ
-   funciona**: en ningún escenario de hoy el agente volvió a entrar en
+   funciona**: en ningún escenario del día el agente volvió a entrar en
    bucle infinito ni devolvió una respuesta final vacía -el síntoma
    original que lo motivó no se repitió ni una vez, pese a que el tope
    se activó varias veces.
-2. **Hallazgo nuevo y más relevante para el informe**: en 5 de 6
-   preguntas no triviales, el agente obtuvo un filtrado PERFECTO de
-   `juzgar_relevancia` (score 10/10) y aun así no procedió limpiamente al
-   siguiente paso (`generar_informe`/`consultar_tipo_cambio`) -ver Tandas
-   2, 3 y 4-. En un caso (memoria, NC-045) esto produjo una conclusión de
-   auditoría incorrecta sobre una alerta de fraude real presente en el
-   documento. Es un hallazgo de comportamiento del agente, reproducible,
-   documentado con trazas crudas completas -no una sospecha sin evidencia.
+2. **Hallazgo central, ahora con 7 reproducciones (tandas 1-5)**: el
+   agente obtiene repetidamente un filtrado PERFECTO de
+   `juzgar_relevancia` (score 10/10) y aun así no procede limpiamente al
+   siguiente paso (`generar_informe`/`consultar_tipo_cambio`) -ver
+   Tandas 2, 3, 4 y 5-. En un caso (memoria, NC-045) esto produjo una
+   conclusión de auditoría incorrecta sobre una alerta de fraude real
+   presente en el documento; en las 2 repeticiones de la Tanda 5
+   (NC-045 parafraseada) el agente fue consistente -siempre falla
+   igual- pero nunca correcto. Es un hallazgo de comportamiento del
+   agente, reproducible, documentado con trazas crudas completas -no
+   una sospecha sin evidencia.
+3. **Los límites de Groq observados en vivo son de 2 tipos distintos** y
+   ambos ocurrieron hoy: por minuto (TPM, 8.000 tokens/min -Tanda 5,
+   NC-045-p1 primer intento-) y por día (TPD, ~200.000 tokens/día -Tanda
+   5, Q2-2025-p1-). El tracer registra ambos como eventos reales con
+   `error_type="RateLimitError"`, distinguibles solo por el cuerpo del
+   error (no por un campo separado), y en ningún caso se reintentó en
+   bucle: cada corrida fallida quedó registrada tal cual y la tanda se
+   detuvo sin forzar reintentos automáticos.
