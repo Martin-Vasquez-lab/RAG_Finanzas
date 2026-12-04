@@ -68,6 +68,24 @@ def _run_with_rate_limit_backoff(graph, deps, pregunta, thread_id, max_attempts=
     raise last_exc
 
 
+def _run_live_una_espera_un_reintento(graph, deps, pregunta, thread_id, espera_segundos=70.0):
+    """Política DISTINTA de `_run_with_rate_limit_backoff` (sin bucle):
+    si Groq devuelve `RateLimitError` -por límite por minuto (TPM) o por
+    límite diario (TPD); Groq no los distingue salvo en el texto del
+    error-, se espera `espera_segundos` UNA sola vez y se reintenta UNA
+    sola vez. Si ese único reintento también falla, la excepción se
+    propaga tal cual -no hay un segundo reintento ni espera adicional-,
+    para que el llamador registre esa corrida como fallida y detenga el
+    resto de la tanda, igual que se hizo en la corrida real del
+    2026-12-03 (ver `docs/evidencia_observabilidad.md`, Tanda 5)."""
+    try:
+        return run_agent_turn(graph, deps, pregunta, thread_id=thread_id)
+    except RateLimitError:
+        print(f"  [rate limit] thread_id={thread_id}; esperando {espera_segundos:.0f}s y reintentando UNA sola vez...")
+        time.sleep(espera_segundos)
+        return run_agent_turn(graph, deps, pregunta, thread_id=thread_id)
+
+
 def _deps_obs(tmp_path, scenario, session_id, run_id, **kwargs):
     """`build_demo_dependencies` real (corpus real de data/raw/, Groq
     real), con `case_log`/`findings_index` aislados en `tmp_path` -no se
@@ -333,51 +351,90 @@ def test_live_fuente_externa_caida(tmp_path):
     assert len(deps.tracer.events) > 0
 
 
+# Mismas 6 preguntas, mismo orden e igual texto que la tanda real del
+# 2026-12-03 (ver docs/evidencia_observabilidad.md, Tanda 5) -no son
+# preguntas nuevas, son las que de verdad se corrieron contra Groq-.
 PARAFRASEOS = {
     "F-1023": [
-        "¿Me puedes indicar el monto total y el RUT del emisor de la factura electrónica F-1023?",
-        "Necesito el RUT del emisor y el monto total registrado en la factura F-1023.",
+        "Necesito saber el RUT de quien emite la factura F-1023 y su monto total, ¿me lo puedes indicar?",
+        "Para la factura F-1023: ¿quién es el RUT emisor y a cuánto asciende el monto total facturado?",
     ],
     "NC-045": [
-        "Indícame el RUT del receptor y el monto total registrado en la nota de crédito NC-045.",
-        "¿Qué RUT de receptor y qué monto total figura en la nota de crédito folio NC-045?",
+        "¿A qué RUT fue emitida la nota de crédito NC-045 y cuál es su monto total?",
+        "Respecto a la nota de crédito NC-045, indícame el RUT de quien la recibió y el monto total de esa nota.",
     ],
     "Q2-2025-RESULTADO": [
-        "¿Cuál fue el resultado operacional durante el segundo trimestre de 2025?",
-        "Necesito saber el resultado operacional correspondiente al Q2 2025.",
+        "¿Cómo le fue a la empresa operacionalmente durante el segundo trimestre de 2025?",
+        "Quisiera conocer la cifra de resultado operacional correspondiente al Q2 de 2025.",
     ],
 }
 
 
 def test_live_parafraseadas_consistencia(tmp_path):
-    """2 parafraseos por pregunta de `ground_truth.json` (6 corridas):
-    consistencia = ¿el campo extraído coincide entre el original (tanda 1,
-    §2 de la evidencia) y sus parafraseos? Puede fallar a mitad por
-    RateLimitError real (cupo diario) -se documenta hasta donde llegue,
-    sin reintentar a la fuerza-."""
-    resultados_por_id: dict[str, list] = {gt["id"]: [] for gt in GROUND_TRUTH}
+    """2 parafraseos por pregunta de `ground_truth.json` (6 corridas),
+    `scenario="parafraseadas"`, `session_id`/`run_id` =
+    `obs-parafraseadas-{id}-p{i}` -misma nomenclatura que
+    `docs/evidencia_observabilidad.md` (Tanda 5), para que esta prueba y
+    esa evidencia hablen de las MISMAS corridas si se vuelve a ejecutar.
+
+    Manejo de límites de tasa (NO se reintenta en bucle): cada corrida
+    usa `_run_live_una_espera_un_reintento` -si Groq devuelve
+    `RateLimitError` (por minuto -TPM- o por día -TPD-, indistinguibles
+    salvo por el texto del error), se espera una vez y se reintenta UNA
+    sola vez. Si ese reintento también falla, la corrida queda registrada
+    como fallida (`status="error"`, `error_type="RateLimitError"`) y el
+    resto de la tanda NO se ejecuta -así se corrió realmente el
+    2026-12-03: 4 de 6 corridas completaron, 1 falló por RateLimitError de
+    cupo diario y la última no se intentó-."""
+    resultados: list[dict] = []
+    detenido = False
     for gt in GROUND_TRUTH:
+        if detenido:
+            break
         for i, parafraseo in enumerate(PARAFRASEOS[gt["id"]], start=1):
-            session_id = f"obs-parafraseo-{gt['id']}-{i}"
+            session_id = f"obs-parafraseadas-{gt['id']}-p{i}"
             deps = _deps_obs(tmp_path, scenario="parafraseadas", session_id=session_id, run_id=session_id)
             graph = build_agent_graph(deps)
-            resultado = _run_with_rate_limit_backoff(graph, deps, parafraseo, thread_id=session_id)
+            try:
+                resultado = _run_live_una_espera_un_reintento(graph, deps, parafraseo, thread_id=session_id)
+            except RateLimitError as exc:
+                print(f"\n[parafraseadas | {session_id}] RateLimitError tras el único reintento: {exc}")
+                resultados.append(
+                    {"session_id": session_id, "id": gt["id"], "status": "error", "error_type": "RateLimitError"}
+                )
+                print("  deteniendo el resto de la tanda (no se reintenta de nuevo).")
+                detenido = True
+                break
 
             secuencia = extract_tool_call_sequence(resultado["messages"])
-            print(f"\n[parafraseadas | {gt['id']} #{i}] pregunta={parafraseo!r}")
+            print(f"\n[parafraseadas | {session_id}] pregunta={parafraseo!r}")
             print(f"  secuencia = {secuencia}")
             print(f"  respuesta final: {resultado['messages'][-1].content!r}")
-            _print_token_summary(f"{gt['id']}-parafraseo{i}", deps)
-            _guardar_traza(f"parafraseo_{gt['id']}_{i}", resultado, deps)
+            _print_token_summary(session_id, deps)
+            _guardar_traza(f"parafraseadas_{gt['id']}-p{i}", resultado, deps)
 
             informe = _informe_real(deps)
             if informe is not None:
-                resultados_por_id[gt["id"]].append(informe.nivel_riesgo_fraude)
-                print(f"  informe real: riesgo={informe.nivel_riesgo_fraude!r} monto={informe.monto_total!r}")
+                print(
+                    f"  informe real: rut={informe.rut_emisor!r} monto={informe.monto_total!r} "
+                    f"riesgo={informe.nivel_riesgo_fraude!r}"
+                )
             else:
-                resultados_por_id[gt["id"]].append(None)
                 print("  (no se generó informe estructurado)")
+            resultados.append(
+                {
+                    "session_id": session_id,
+                    "id": gt["id"],
+                    "status": "ok",
+                    "rut_emisor": informe.rut_emisor if informe else None,
+                    "monto_total": informe.monto_total if informe else None,
+                    "nivel_riesgo_fraude": informe.nivel_riesgo_fraude if informe else None,
+                }
+            )
+            assert len(deps.tracer.events) > 0, f"{session_id}: el tracer no registró ningún evento."
 
-    for gt_id, valores in resultados_por_id.items():
-        print(f"\n[parafraseadas | {gt_id}] valores de nivel_riesgo_fraude: {valores}")
-        print(f"  consistencia: {consistency_rate(valores)}")
+    for gt in GROUND_TRUTH:
+        valores = [r["nivel_riesgo_fraude"] for r in resultados if r["id"] == gt["id"] and r["status"] == "ok"]
+        if valores:
+            print(f"\n[parafraseadas | {gt['id']}] valores de nivel_riesgo_fraude: {valores}")
+            print(f"  consistencia: {consistency_rate(valores)}")
